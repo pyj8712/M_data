@@ -89,7 +89,17 @@ def convert_df(df: pd.DataFrame) -> pd.DataFrame:
     for c in df_work.columns:
         df_work[c] = df_work[c].astype(str).str.strip()
 
-    df_work = df_work.drop_duplicates(subset=["검체번호", "검사항목"], keep="first")
+    # 같은 (검체번호, 검사항목)에서 실값 우선, 실값이 여러 개면 마지막 값 선택
+    df_work["_idx"]  = range(len(df_work))          # 원본 순서 보존
+    df_work["_star"] = (df_work["결과"] == "****").astype(int)
+    # ****행 먼저(_star 내림차순), 같은 _star 안에서는 원본 순서(_idx 오름차순)
+    # → keep="last" 시 실값 중 마지막 것, 실값 없으면 **** 중 마지막 것을 선택
+    df_work = df_work.sort_values(
+        ["검체번호", "검사항목", "_star", "_idx"],
+        ascending=[True, True, False, True]
+    )
+    df_work = df_work.drop_duplicates(subset=["검체번호", "검사항목"], keep="last")
+    df_work = df_work.drop(columns=["_idx", "_star"])
 
     # 결과일시 → YYYY-MM-DD
     df_work["결과일시"] = pd.to_datetime(df_work["결과일시"], errors="coerce").dt.strftime("%Y-%m-%d").fillna(df_work["결과일시"])
@@ -113,15 +123,24 @@ def convert_df(df: pd.DataFrame) -> pd.DataFrame:
     pivot   = pivot[fixed + ordered + extra + tail]
 
     # 검사항목 결과가 모두 "****"인 행 제거
+    # - 같은 검체번호에 실값 행이 있으면 ****행만 제거
+    # - 단독 ****행도 제거
     item_cols = [c for c in pivot.columns if c not in ["순번", "검체번호", "결과일시", "비고"]]
     stars_deleted = 0
     if item_cols:
         def _all_stars(row):
             vals = [v for v in row if pd.notna(v) and str(v).strip() not in ("", "nan")]
             return len(vals) > 0 and all(str(v).strip() == "****" for v in vals)
-        mask = pivot[item_cols].apply(_all_stars, axis=1)
-        stars_deleted = int(mask.sum())
-        pivot = pivot[~mask]
+        stars_mask = pivot[item_cols].apply(_all_stars, axis=1)
+        # 실값이 있는 검체번호 목록
+        real_specimens = set(pivot.loc[~stars_mask, "검체번호"])
+        # ****행 중 같은 검체번호에 실값 행이 있는 경우만 먼저 제거
+        dup_remove = stars_mask & pivot["검체번호"].isin(real_specimens)
+        pivot = pivot[~dup_remove]
+        # 나머지 단독 ****행도 제거
+        stars_mask2 = pivot[item_cols].apply(_all_stars, axis=1)
+        stars_deleted = int(dup_remove.sum()) + int(stars_mask2.sum())
+        pivot = pivot[~stars_mask2]
 
     try:
         pivot["_s"] = pd.to_numeric(pivot["순번"])
@@ -259,6 +278,7 @@ HTML = r"""<!DOCTYPE html>
 
   tbody tr:nth-child(even) { background: #f8fafc; }
   tbody tr:hover { background: #eff6ff; }
+  tbody tr[style*="fefce8"]:hover { background: #fef08a; }
   tbody td {
     padding: 7px 14px; white-space: nowrap; border-right: 1px solid #e5e7eb;
     border-bottom: 1px solid #f1f5f9;
@@ -450,6 +470,14 @@ convertBtn.addEventListener('click', async () => {
     allRows   = json.rows;
     currentPage = 1;
 
+    // 검체번호 중복 집계
+    const specimenCount = {};
+    allRows.forEach(r => {
+      const v = r['검체번호'] ?? '';
+      specimenCount[v] = (specimenCount[v] || 0) + 1;
+    });
+    window._dupSpecimens = new Set(Object.keys(specimenCount).filter(k => specimenCount[k] > 1));
+
     renderStats(json);
     renderTable();
     previewSec.style.display = 'block';
@@ -490,14 +518,17 @@ function renderTable() {
   const start = (currentPage - 1) * PAGE_SIZE;
   const page  = allRows.slice(start, start + PAGE_SIZE);
 
-  tbody.innerHTML = page.map(row =>
-    '<tr>' + allCols.map(c => {
+  const dups = window._dupSpecimens || new Set();
+  tbody.innerHTML = page.map(row => {
+    const isDup = dups.has(row['검체번호'] ?? '');
+    const rowStyle = isDup ? ' style="background:#fefce8;"' : '';
+    return '<tr' + rowStyle + '>' + allCols.map(c => {
       const v = row[c] ?? '';
       const empty = (v === '' || v === 'nan' || v === 'None') ? ' class="empty"' : '';
       const disp  = (v === '' || v === 'nan' || v === 'None') ? '—' : v;
       return `<td${empty}>${disp}</td>`;
-    }).join('') + '</tr>'
-  ).join('');
+    }).join('') + '</tr>';
+  }).join('');
 
   renderPager();
 }
