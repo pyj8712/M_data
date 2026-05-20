@@ -42,6 +42,17 @@ if uploaded_file:
         # 원본 데이터 읽기 (헤더 없이 읽어서 행 번호 기준으로 처리)
         df_raw = pd.read_excel(uploaded_file, sheet_name=sheet, header=None)
 
+    # ── 0) FV 열(엑셀 열 알파벳) 이후의 열 삭제 (최우선) ───────────
+    def excel_col_to_idx(col_str):
+        result = 0
+        for ch in col_str.upper():
+            result = result * 26 + (ord(ch) - ord("A") + 1)
+        return result - 1  # 0-based
+
+    fv_idx = excel_col_to_idx("FV")  # 177 (0-based)
+    if len(df_raw.columns) > fv_idx + 1:
+        df_raw = df_raw.iloc[:, : fv_idx + 1]
+
     # ── 1) 원본 1행(index 0) 삭제 ──────────────────────────────────
     df = df_raw.drop(index=0).reset_index(drop=True)
     # 이제 index 0 = 원본 2행(열명), index 1 = 원본 3행, index 2+ = 원본 4행~
@@ -73,25 +84,28 @@ if uploaded_file:
     drop_cols = [col for col, name in zip(df.columns, col_name_row) if str(name).strip() in ALWAYS_DROP]
     df_result = df.drop(columns=drop_cols)
 
-    # ── 5) 맨 왼쪽에 "No" 열 추가 (열명 행: "No", 데이터 행: 1부터 순번) ──
-    no_values = ["No"] + list(range(1, len(df_result)))
-    df_result.insert(0, "No", no_values)
-
-    # ── 7) Flag 열 중 "System Error" 값이 있는 행 삭제 ─────────────
-    col_name_row = df_result.iloc[0]
-    flag_cols = [col for col, name in zip(df_result.columns, col_name_row) if "Flag" in str(name)]
-    if flag_cols:
+    # ── 5) 4열 이후 모든 값이 0 또는 ****인 행 삭제 ─────────────────
+    if len(df_result.columns) > 3:
         header = df_result.iloc[:1]
         data = df_result.iloc[1:]
-        mask = data[flag_cols].apply(lambda col: col.astype(str).str.contains("System Error", na=False)).any(axis=1)
-        data = data[~mask]
+        target_cols = df_result.columns[3:]
+        def is_zero_or_star(v):
+            if pd.isna(v):
+                return True
+            s = str(v).strip()
+            if s in ("", "None", "nan", "****"):
+                return True
+            try:
+                return float(s) == 0
+            except Exception:
+                return False
+        all_zero_star = data[target_cols].apply(lambda col: col.map(is_zero_or_star)).all(axis=1)
+        data = data[~all_zero_star]
         df_result = pd.concat([header, data], ignore_index=True)
 
-    # ── 9) "Flag" 포함 열을 맨 오른쪽으로 이동 ──────────────────────
-    col_name_row = df_result.iloc[0]
-    flag_cols = [col for col, name in zip(df_result.columns, col_name_row) if "Flag" in str(name)]
-    other_cols = [col for col in df_result.columns if col not in flag_cols]
-    df_result = df_result[other_cols + flag_cols]
+    # ── 6) 맨 왼쪽에 "No" 열 추가 (모든 행 삭제 후 순번 부여) ────────
+    no_values = ["No"] + list(range(1, len(df_result)))
+    df_result.insert(0, "No", no_values)
 
     # ── 10) "Time of analysis" 열 → YYYY-MM-DD 형식으로 변환 ────────
     col_name_row = df_result.iloc[0]
@@ -116,8 +130,63 @@ if uploaded_file:
         data_idx = df_result.index[1:]
         df_result.loc[data_idx, toa_col] = df_result.loc[data_idx, toa_col].apply(to_date)
 
+    # ── 기존 CSV와 병합 ───────────────────────────────────────────────
+    st.divider()
+    existing_file = st.file_uploader("기존 변환 파일 (CSV) — 선택사항", type=["csv"], key="existing")
+
+    if existing_file:
+        existing_bytes = existing_file.read()
+        df_existing = None
+        for enc in ("utf-8-sig", "utf-8", "cp949", "euc-kr"):
+            try:
+                df_existing = pd.read_csv(io.BytesIO(existing_bytes), header=None, encoding=enc)
+                break
+            except Exception:
+                continue
+
+        if df_existing is not None:
+            # 기존 파일의 헤더 행(index 0) 제거 후 데이터만 추출
+            existing_data = df_existing.iloc[1:]
+            new_data = df_result.iloc[1:]
+
+            # 열 수 맞추기 (부족한 열은 빈 값으로 채움)
+            max_cols = max(len(df_result.columns), len(df_existing.columns))
+            merged_data = pd.concat([existing_data, new_data], ignore_index=True)
+
+            # 헤더는 새 파일 기준 유지
+            df_result = pd.concat([df_result.iloc[:1], merged_data], ignore_index=True)
+
+            # No 순번 재부여
+            no_col = df_result.columns[0]
+            df_result.loc[df_result.index[1:], no_col] = range(1, len(df_result))
+
+            st.success(f"병합 완료 — 기존 {len(existing_data)}행 + 신규 {len(new_data)}행 = 총 {len(merged_data)}행")
+        else:
+            st.error("기존 CSV 파일을 읽을 수 없습니다.")
+
     st.subheader("미리보기")
-    st.dataframe(df_result, use_container_width=True)
+
+    # Sample ID 중복 행 강조
+    col_name_row = df_result.iloc[0]
+    si_disp_col = next(
+        (col for col, name in zip(df_result.columns, col_name_row) if str(name).strip() == "Sample ID"),
+        None,
+    )
+    if si_disp_col is not None:
+        data_part = df_result.iloc[1:]
+        dup_indices = set(data_part[data_part[si_disp_col].duplicated(keep=False)].index)
+
+        def highlight_dup(row):
+            if row.name in dup_indices:
+                return ["background-color: #FFD580"] * len(row)
+            return [""] * len(row)
+
+        total_cells = df_result.shape[0] * df_result.shape[1]
+        pd.set_option("styler.render.max_elements", total_cells + 1)
+        st.dataframe(df_result.style.apply(highlight_dup, axis=1), use_container_width=True)
+    else:
+        st.dataframe(df_result, use_container_width=True)
+
     st.caption(f"{len(df_result)}행 × {len(df_result.columns)}열")
 
     # CSV 다운로드
@@ -125,8 +194,13 @@ if uploaded_file:
     df_result.to_csv(csv_buffer, index=False, header=False, encoding="utf-8-sig")
     csv_bytes = csv_buffer.getvalue().encode("utf-8-sig")
 
-    original_name = uploaded_file.name.rsplit(".", 1)[0]
-    csv_filename = f"{original_name}.csv"
+    # 파일명: 마지막 행의 Time of analysis - No 값
+    last_row = df_result.iloc[-1]
+    col_name_row = df_result.iloc[0]
+    toa_col2 = next((col for col, name in zip(df_result.columns, col_name_row) if str(name).strip() == "Time of analysis"), None)
+    last_toa = str(last_row[toa_col2]).strip() if toa_col2 is not None else ""
+    last_no = str(last_row["No"]).strip() if "No" in df_result.columns else ""
+    csv_filename = f"{last_toa}({last_no}).csv"
 
     st.download_button(
         label="CSV 파일 다운로드",
