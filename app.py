@@ -60,7 +60,7 @@ if uploaded_file:
     # 열명 행(index 0) 참조용
     col_name_row = df.iloc[0]
 
-    # ── 2) Sample ID = 0 인 행 삭제 (열명 행 제외한 데이터 행 대상) ──
+    # ── 2) Sample ID = 0 인 행 삭제 ────────────────────────────────
     si_col = next(
         (col for col, name in zip(df.columns, col_name_row) if str(name).strip() == "Sample ID"),
         None,
@@ -71,20 +71,60 @@ if uploaded_file:
         data = data[data[si_col].astype(str).str.strip() != "0"]
         df = pd.concat([header, data], ignore_index=True)
 
-    # ── 3) 열명 제외 나머지 행에서 값이 없거나 모두 ****인 열 삭제 ──
+    # ── 3) "Sample Mode", "Test Panel" 열 삭제 ──────────────────────
+    col_name_row = df.iloc[0]
+    ALWAYS_DROP = {"Sample Mode", "Test Panel"}
+    drop_cols = [col for col, name in zip(df.columns, col_name_row) if str(name).strip() in ALWAYS_DROP]
+    df = df.drop(columns=drop_cols)
+
+    # ── 4) PMN% 값이 있는 행은 PMN%~마지막 열 데이터를 오른쪽으로 2열 이동 ──
+    df = df.astype(object)
+    col_name_row = df.iloc[0]
+    pmn_col = next(
+        (col for col, name in zip(df.columns, col_name_row) if str(name).strip() == "PMN%"),
+        None,
+    )
+    if pmn_col is not None:
+        pmn_pos = df.columns.get_loc(pmn_col)
+        new_col1 = len(df.columns)
+        new_col2 = len(df.columns) + 1
+        df[new_col1] = None
+        df[new_col2] = None
+        shift_cols = list(df.columns[pmn_pos: -2])
+        for idx in df.index[1:]:
+            val = df.at[idx, pmn_col]
+            if pd.notna(val) and str(val).strip() not in ("", "None", "nan"):
+                row_vals = df.loc[idx, shift_cols].tolist()
+                target_cols = list(df.columns[pmn_pos + 2: pmn_pos + 2 + len(shift_cols)])
+                for tc, v in zip(target_cols, row_vals):
+                    df.at[idx, tc] = v
+                df.at[idx, df.columns[pmn_pos]] = None
+                df.at[idx, df.columns[pmn_pos + 1]] = None
+        df.columns = range(len(df.columns))
+
+    # ── 5) 열명 제외 값이 없거나 모두 ****인 열 삭제 ───────────────
     data_rows = df.iloc[1:]
     cols_to_keep = data_rows.apply(
         lambda col: col.map(lambda v: pd.notna(v) and str(v).strip() != "****").any()
     )
     df = df.loc[:, cols_to_keep]
 
-    # ── 4) "Sample Mode", "Test Panel" 열 삭제 ──────────────────────
-    col_name_row = df.iloc[0]
-    ALWAYS_DROP = {"Sample Mode", "Test Panel"}
-    drop_cols = [col for col, name in zip(df.columns, col_name_row) if str(name).strip() in ALWAYS_DROP]
-    df_result = df.drop(columns=drop_cols)
+    # ── 6) NRBC#, NRBC% 중복 열 비교 후 오른쪽 열 삭제 ────────────
+    col_name_row = df.iloc[0].astype(str)
+    drop_extra = []
+    for target_name in ("NRBC#", "NRBC%"):
+        matched = [col for col, name in zip(df.columns, col_name_row) if str(name).strip() == target_name]
+        if len(matched) >= 2:
+            left, right = matched[0], matched[1]
+            data = df.iloc[1:]
+            if data[left].astype(str).reset_index(drop=True).equals(data[right].astype(str).reset_index(drop=True)):
+                drop_extra.append(right)
+    if drop_extra:
+        df = df.drop(columns=drop_extra)
 
-    # ── 5) 4열 이후 모든 값이 0 또는 ****인 행 삭제 ─────────────────
+    # ── 7) 4열 이후 모든 값이 0 또는 ****인 행 삭제 ────────────────
+    df_result = df.reset_index(drop=True)
+    df_result.columns = range(len(df_result.columns))
     if len(df_result.columns) > 3:
         header = df_result.iloc[:1]
         data = df_result.iloc[1:]
@@ -103,11 +143,11 @@ if uploaded_file:
         data = data[~all_zero_star]
         df_result = pd.concat([header, data], ignore_index=True)
 
-    # ── 6) 맨 왼쪽에 "No" 열 추가 (모든 행 삭제 후 순번 부여) ────────
+    # ── 8) 맨 왼쪽에 "No" 열 추가 ──────────────────────────────────
     no_values = ["No"] + list(range(1, len(df_result)))
     df_result.insert(0, "No", no_values)
 
-    # ── 10) "Time of analysis" 열 → YYYY-MM-DD 형식으로 변환 ────────
+    # ── 9) "Time of analysis" 열 → YYYY-MM-DD 형식으로 변환 ─────────
     col_name_row = df_result.iloc[0]
     toa_col = next(
         (col for col, name in zip(df_result.columns, col_name_row) if str(name).strip() == "Time of analysis"),
@@ -126,43 +166,8 @@ if uploaded_file:
                 return pd.to_datetime(s, errors="coerce").strftime("%Y-%m-%d")
             except Exception:
                 return val
-
         data_idx = df_result.index[1:]
         df_result.loc[data_idx, toa_col] = df_result.loc[data_idx, toa_col].apply(to_date)
-
-    # ── 기존 CSV와 병합 ───────────────────────────────────────────────
-    st.divider()
-    existing_file = st.file_uploader("기존 변환 파일 (CSV) — 선택사항", type=["csv"], key="existing")
-
-    if existing_file:
-        existing_bytes = existing_file.read()
-        df_existing = None
-        for enc in ("utf-8-sig", "utf-8", "cp949", "euc-kr"):
-            try:
-                df_existing = pd.read_csv(io.BytesIO(existing_bytes), header=None, encoding=enc)
-                break
-            except Exception:
-                continue
-
-        if df_existing is not None:
-            # 기존 파일의 헤더 행(index 0) 제거 후 데이터만 추출
-            existing_data = df_existing.iloc[1:]
-            new_data = df_result.iloc[1:]
-
-            # 열 수 맞추기 (부족한 열은 빈 값으로 채움)
-            max_cols = max(len(df_result.columns), len(df_existing.columns))
-            merged_data = pd.concat([existing_data, new_data], ignore_index=True)
-
-            # 헤더는 새 파일 기준 유지
-            df_result = pd.concat([df_result.iloc[:1], merged_data], ignore_index=True)
-
-            # No 순번 재부여
-            no_col = df_result.columns[0]
-            df_result.loc[df_result.index[1:], no_col] = range(1, len(df_result))
-
-            st.success(f"병합 완료 — 기존 {len(existing_data)}행 + 신규 {len(new_data)}행 = 총 {len(merged_data)}행")
-        else:
-            st.error("기존 CSV 파일을 읽을 수 없습니다.")
 
     st.subheader("미리보기")
 
